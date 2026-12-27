@@ -1,0 +1,8 @@
+node_modules/
+dist/
+*.log
+*.part
+*.meshdrop.json
+.tmp/
+benchmark-results/
+received/

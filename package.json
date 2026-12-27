@@ -1,0 +1,33 @@
+{
+  "name": "meshdrop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "LAN-first peer-to-peer file transfer engine built with Node.js and TypeScript",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b --pretty false",
+    "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
+    "test": "npm run build && node --test dist/tests/integration/*.test.js dist/tests/reliability/*.test.js dist/tests/performance/*.test.js",
+    "test:integration": "npm run build && node --test dist/tests/integration/*.test.js",
+    "test:reliability": "npm run build && node --test dist/tests/reliability/*.test.js",
+    "test:performance": "npm run build && node --test dist/tests/performance/*.test.js",
+    "receive": "node dist/apps/agent/src/index.js receive",
+    "send": "node dist/apps/agent/src/index.js send",
+    "benchmark": "node dist/apps/agent/src/index.js benchmark",
+    "web": "node dist/apps/agent/src/index.js web",
+    "build:dashboard": "npm --prefix apps/dashboard run build",
+    "build:all": "npm run build && npm run build:dashboard"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/ws": "^8.5.14",
+    "typescript": "^5.7.0"
+  }
+}
