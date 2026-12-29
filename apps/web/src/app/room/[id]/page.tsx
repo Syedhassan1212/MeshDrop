@@ -1,0 +1,484 @@
+"use client";
+
+import Link from "next/link";
+import { useParams, useRouter } from "next/navigation";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { deriveRoomKey, sha256HexFromBlob } from "@/lib/crypto-client";
+import type {
+  PeerDiagnostics,
+  RoomEvent,
+  RoomParticipant,
+  SharedFileMeta,
+  TransferRequestRecord,
+} from "@/lib/types";
+import {
+  attachReceiverDataChannel,
+  createLanPeerConnection,
+  sendFileOverDataChannel,
+} from "@/lib/webrtc-transfer";
+
+function formatBytes(bytes: number): string {
+  if (bytes === 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  const idx = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  return `${(bytes / Math.pow(1024, idx)).toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+}
+
+export default function RoomPage() {
+  const params = useParams<{ id: string }>();
+  const router = useRouter();
+  const roomId = params.id;
+
+  const [inviteSecret, setInviteSecret] = useState("");
+  const [roomKey, setRoomKey] = useState<CryptoKey | null>(null);
+  const [roomName, setRoomName] = useState("Loading...");
+  const [expiresAt, setExpiresAt] = useState("");
+  const [me, setMe] = useState<RoomParticipant | null>(null);
+  const [participants, setParticipants] = useState<RoomParticipant[]>([]);
+  const [files, setFiles] = useState<SharedFileMeta[]>([]);
+  const [transfers, setTransfers] = useState<TransferRequestRecord[]>([]);
+  const [progress, setProgress] = useState<Record<string, { pct: number; mbps: number }>>({});
+  const [diagnostics, setDiagnostics] = useState<Record<string, PeerDiagnostics>>({});
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  const localFilesRef = useRef<Map<string, File>>(new Map());
+  const peersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const lastSeqRef = useRef(0);
+
+  // Extract secret from URL #fragment (never sent to server)
+  useEffect(() => {
+    const hash = window.location.hash.replace(/^#/, "");
+    if (!hash) {
+      setError("Missing invitation secret in URL (#fragment). Re-open the full invite link.");
+      return;
+    }
+    setInviteSecret(hash);
+    void deriveRoomKey(hash, roomId).then(setRoomKey);
+  }, [roomId]);
+
+  const loadRoom = useCallback(async () => {
+    const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}`, { cache: "no-store" });
+    if (!res.ok) {
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      setError(data.error ?? "Unable to load room (are you authorized?)");
+      return;
+    }
+    const data = (await res.json()) as {
+      room: { name: string; expiresAt: string };
+      me: RoomParticipant;
+      participants: RoomParticipant[];
+      files: SharedFileMeta[];
+      transfers: TransferRequestRecord[];
+      lastEventSeq: number;
+    };
+    setRoomName(data.room.name);
+    setExpiresAt(data.room.expiresAt);
+    setMe(data.me);
+    setParticipants(data.participants);
+    setFiles(data.files);
+    setTransfers(data.transfers);
+    lastSeqRef.current = data.lastEventSeq;
+  }, [roomId]);
+
+  useEffect(() => {
+    void loadRoom();
+  }, [loadRoom]);
+
+  const handleSignalingEvent = useCallback(
+    async (ev: RoomEvent) => {
+      if (!roomKey) return;
+      if (ev.type === "signal.offer") {
+        const transferId = String(ev.payload.transferId);
+        const fromId = String(ev.payload.fromParticipantId);
+        const sdp = ev.payload.sdp as RTCSessionDescriptionInit;
+        const tr = transfers.find((t) => t.id === transferId);
+        if (!tr) return;
+
+        const pc = createLanPeerConnection();
+        peersRef.current.set(transferId, pc);
+        pc.onicecandidate = (iceEv) => {
+          if (!iceEv.candidate) return;
+          void fetch("/api/signaling/ice", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              transferId,
+              toParticipantId: fromId,
+              candidate: iceEv.candidate.toJSON(),
+            }),
+          });
+        };
+        pc.ondatachannel = (dcEv) => {
+          attachReceiverDataChannel({
+            pc,
+            dc: dcEv.channel,
+            transferId,
+            expectedSha256: tr.fileSha256,
+            expectedSize: tr.fileSize,
+            roomKey,
+            callbacks: {
+              onProgress: ({ pct, throughputMBps }) =>
+                setProgress((p) => ({ ...p, [transferId]: { pct, mbps: throughputMBps } })),
+              onDiagnostics: (diag) =>
+                setDiagnostics((d) => ({ ...d, [transferId]: diag })),
+              onComplete: ({ verified }) => {
+                setStatusMsg(
+                  verified
+                    ? `Downloaded and SHA-256 verified ${tr.fileName}.`
+                    : `Verification failed for ${tr.fileName}.`,
+                );
+              },
+              onError: (err) => setError(err.message),
+            },
+          });
+        };
+
+        await pc.setRemoteDescription(sdp);
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        await fetch("/api/signaling/answer", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            transferId,
+            toParticipantId: fromId,
+            sdp: answer,
+          }),
+        });
+      } else if (ev.type === "signal.answer") {
+        const transferId = String(ev.payload.transferId);
+        const sdp = ev.payload.sdp as RTCSessionDescriptionInit;
+        const pc = peersRef.current.get(transferId);
+        if (pc) {
+          await pc.setRemoteDescription(sdp);
+        }
+      } else if (ev.type === "signal.ice") {
+        const transferId = String(ev.payload.transferId);
+        const candidate = ev.payload.candidate as RTCIceCandidateInit;
+        const pc = peersRef.current.get(transferId);
+        if (pc && candidate) {
+          await pc.addIceCandidate(candidate).catch(() => {});
+        }
+      }
+    },
+    [roomKey, transfers],
+  );
+
+  // Poll Vercel control-plane events cleanly (survives serverless restarts)
+  useEffect(() => {
+    if (!me) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await fetch(
+          `/api/rooms/${encodeURIComponent(roomId)}/events?after=${lastSeqRef.current}`,
+          { cache: "no-store" },
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          events: RoomEvent[];
+          lastEventSeq: number;
+          participants: RoomParticipant[];
+          files: SharedFileMeta[];
+          transfers: TransferRequestRecord[];
+        };
+        setParticipants(data.participants);
+        setFiles(data.files);
+        setTransfers(data.transfers);
+        if (data.lastEventSeq > lastSeqRef.current) {
+          lastSeqRef.current = data.lastEventSeq;
+        }
+        for (const ev of data.events) {
+          if (ev.type.startsWith("signal.")) {
+            await handleSignalingEvent(ev);
+          }
+        }
+      } catch {
+        // Transient network hiccup; next poll retries automatically
+      }
+    }, 1500);
+
+    return () => window.clearInterval(timer);
+  }, [me, roomId, handleSignalingEvent]);
+
+  const handleShareFile = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    setError(null);
+    for (const file of Array.from(fileList)) {
+      const sha256 = await sha256HexFromBlob(file);
+      const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/files`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: file.name,
+          mimeType: file.type || "application/octet-stream",
+          size: file.size,
+          sha256,
+        }),
+      });
+      const data = (await res.json()) as { file?: SharedFileMeta; error?: string };
+      if (!res.ok || !data.file) {
+        setError(data.error ?? "Failed to advertise file");
+        continue;
+      }
+      localFilesRef.current.set(data.file.id, file);
+      setFiles((prev) => [data.file!, ...prev]);
+    }
+    setStatusMsg("File advertised in room pool (stays on your device until requested).");
+  };
+
+  const handleRequestDownload = async (fileId: string) => {
+    setError(null);
+    const res = await fetch("/api/transfers/request", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fileId }),
+    });
+    const data = (await res.json()) as { transfer?: TransferRequestRecord; error?: string };
+    if (!res.ok || !data.transfer) {
+      setError(data.error ?? "Could not request file");
+      return;
+    }
+    setTransfers((prev) => [data.transfer!, ...prev]);
+    setStatusMsg("Download requested. Waiting for the file owner to approve.");
+  };
+
+  const handleAcceptRequest = async (tr: TransferRequestRecord) => {
+    if (!roomKey) return;
+    const localFile = localFilesRef.current.get(tr.fileId);
+    if (!localFile) {
+      setError("Original file is no longer loaded in this browser tab.");
+      return;
+    }
+
+    const res = await fetch(`/api/transfers/${encodeURIComponent(tr.id)}/accept`, {
+      method: "POST",
+    });
+    if (!res.ok) {
+      setError("Failed to accept request");
+      return;
+    }
+
+    const pc = createLanPeerConnection();
+    peersRef.current.set(tr.id, pc);
+    const dc = pc.createDataChannel(`meshdrop-${tr.id}`, { ordered: true });
+
+    pc.onicecandidate = (iceEv) => {
+      if (!iceEv.candidate) return;
+      void fetch("/api/signaling/ice", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          transferId: tr.id,
+          toParticipantId: tr.receiverId,
+          candidate: iceEv.candidate.toJSON(),
+        }),
+      });
+    };
+
+    dc.onopen = () => {
+      void sendFileOverDataChannel({
+        pc,
+        dc,
+        file: localFile,
+        transferId: tr.id,
+        roomKey,
+        callbacks: {
+          onProgress: ({ pct, throughputMBps }) =>
+            setProgress((p) => ({ ...p, [tr.id]: { pct, mbps: throughputMBps } })),
+          onDiagnostics: (diag) =>
+            setDiagnostics((d) => ({ ...d, [tr.id]: diag })),
+          onComplete: () => setStatusMsg(`Finished sending ${tr.fileName} over WebRTC.`),
+          onError: (err) => setError(err.message),
+        },
+      });
+    };
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await fetch("/api/signaling/offer", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        transferId: tr.id,
+        toParticipantId: tr.receiverId,
+        sdp: offer,
+      }),
+    });
+  };
+
+  const handleRejectRequest = async (id: string) => {
+    await fetch(`/api/transfers/${encodeURIComponent(id)}/reject`, { method: "POST" });
+  };
+
+  const handleLeave = async () => {
+    await fetch(`/api/rooms/${encodeURIComponent(roomId)}/leave`, { method: "POST" });
+    router.push("/");
+  };
+
+  const inviteUrl =
+    typeof window !== "undefined" && inviteSecret
+      ? `${window.location.origin}/room/${roomId}#${inviteSecret}`
+      : "";
+
+  return (
+    <main className="container">
+      <header className="topbar">
+        <div>
+          <Link href="/" className="brand">
+            MeshDrop v2.0
+          </Link>
+          <div className="muted">
+            {roomName} {expiresAt ? `· expires ${new Date(expiresAt).toLocaleTimeString()}` : ""}
+          </div>
+        </div>
+        <button type="button" className="btn btn-compact btn-danger" onClick={() => void handleLeave()}>
+          Leave room
+        </button>
+      </header>
+
+      {error && (
+        <div className="notice error" role="alert">
+          {error}
+        </div>
+      )}
+      {statusMsg && (
+        <div className="notice" role="status">
+          {statusMsg}
+        </div>
+      )}
+
+      {inviteUrl && (
+        <section className="panel">
+          <h2>Invite link (includes #secret for E2EE)</h2>
+          <div className="row" style={{ marginTop: 0 }}>
+            <span className="mono" style={{ overflowWrap: "anywhere", flex: 1 }}>
+              {inviteUrl}
+            </span>
+            <button
+              type="button"
+              className="btn btn-compact btn-primary"
+              onClick={() => {
+                void navigator.clipboard.writeText(inviteUrl).then(() => {
+                  setCopied(true);
+                  setTimeout(() => setCopied(false), 2000);
+                });
+              }}
+            >
+              {copied ? "Copied" : "Copy link"}
+            </button>
+          </div>
+        </section>
+      )}
+
+      <div className="grid-2">
+        <section className="panel">
+          <h2>Participants ({participants.length})</h2>
+          {participants.map((p) => (
+            <div key={p.id} className="row">
+              <span>
+                <strong>{p.name}</strong> {p.id === me?.id ? "(you)" : ""}
+              </span>
+              <span className={`badge ${p.role === "host" ? "active" : "ok"}`}>{p.role}</span>
+            </div>
+          ))}
+        </section>
+
+        <section className="panel">
+          <h2>Share file into room pool</h2>
+          <p className="muted">
+            File metadata is listed for room members. The file itself stays on your device.
+          </p>
+          <input type="file" multiple onChange={(e) => void handleShareFile(e.target.files)} />
+        </section>
+      </div>
+
+      <section className="panel">
+        <h2>Shared file pool ({files.length})</h2>
+        {files.length === 0 ? (
+          <p className="muted">No files shared yet.</p>
+        ) : (
+          files.map((f) => (
+            <div key={f.id} className="row">
+              <div>
+                <strong>{f.name}</strong>
+                <div className="muted mono">
+                  {formatBytes(f.size)} · owner: {f.ownerName} · SHA-256 {f.sha256.slice(0, 10)}
+                </div>
+              </div>
+              {f.ownerId === me?.id ? (
+                <span className="badge active">Shared by you</span>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-compact btn-primary"
+                  onClick={() => void handleRequestDownload(f.id)}
+                >
+                  Request download
+                </button>
+              )}
+            </div>
+          ))
+        )}
+      </section>
+
+      <section className="panel">
+        <h2>Transfers &amp; WebRTC diagnostics</h2>
+        {transfers.length === 0 ? (
+          <p className="muted">No transfer requests yet.</p>
+        ) : (
+          transfers.map((tr) => {
+            const p = progress[tr.id];
+            const d = diagnostics[tr.id];
+            return (
+              <div key={tr.id} className="row" style={{ flexDirection: "column", alignItems: "stretch" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                  <span>
+                    <strong>{tr.fileName}</strong> ({tr.senderName} to {tr.receiverName})
+                  </span>
+                  <span className="badge active">{tr.status}</span>
+                </div>
+                {p && (
+                  <>
+                    <div className="progress-track">
+                      <div className="progress-fill" style={{ width: `${p.pct}%` }} />
+                    </div>
+                    <div className="muted mono">
+                      {p.pct}% · {p.mbps.toFixed(1)} MB/s
+                    </div>
+                  </>
+                )}
+                {d && (
+                  <div className="muted mono">
+                    Path: {d.networkPath} ({d.candidateType}) · ICE: {d.iceState} · DC:{" "}
+                    {d.dataChannelState}
+                    {d.rttMs !== null ? ` · RTT ${d.rttMs} ms` : ""}
+                  </div>
+                )}
+                {tr.senderId === me?.id && tr.status === "pending" && (
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn btn-compact btn-primary"
+                      onClick={() => void handleAcceptRequest(tr)}
+                    >
+                      Approve &amp; send
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-compact btn-danger"
+                      onClick={() => void handleRejectRequest(tr.id)}
+                    >
+                      Reject
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })
+        )}
+      </section>
+    </main>
+  );
+}

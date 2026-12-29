@@ -177,86 +177,99 @@ export async function runWifiSpeedTest(
   sizeMb: number,
   onStatus: (label: string, pct: number, liveMBps?: number) => void,
 ): Promise<SpeedTestResult> {
-  // 1. Ping latency
+  // 1. Ping latency (warm up connection, then take second request)
   onStatus("Measuring latency...", 5);
+  await fetch("/api/health", { cache: "no-store" });
   const pingStart = performance.now();
   const pingRes = await fetch("/api/health", { cache: "no-store" });
   if (!pingRes.ok) throw new Error("Could not reach PC agent");
   await pingRes.text();
   const pingMs = Math.round((performance.now() - pingStart) * 10) / 10;
 
-  // 2. Download test (PC -> Phone/Browser)
-  onStatus("Testing download speed...", 10);
-  const dlStart = performance.now();
-  const dlRes = await fetch(`/api/speedtest/download?mb=${sizeMb}`, { cache: "no-store" });
-  if (!dlRes.ok || !dlRes.body) throw new Error(`Download test failed (HTTP ${dlRes.status})`);
+  const STREAMS = 4;
   const totalBytes = sizeMb * 1024 * 1024;
-  const reader = dlRes.body.getReader();
+  const perStreamMb = Math.max(1, Math.ceil(sizeMb / STREAMS));
+  const actualDlTarget = perStreamMb * STREAMS * 1024 * 1024;
+
+  // 2. Parallel download test (PC -> Phone/Browser)
+  onStatus(`Testing download speed (${STREAMS} streams)...`, 10);
+  const dlStart = performance.now();
   let dlBytes = 0;
-  let lastEmit = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    dlBytes += value.byteLength;
-    const now = performance.now();
-    if (now - lastEmit > 120) {
-      lastEmit = now;
-      const elapsedSec = Math.max((now - dlStart) / 1000, 0.001);
-      const pct = 10 + Math.round((dlBytes / totalBytes) * 40);
-      onStatus("Testing download speed...", Math.min(50, pct), dlBytes / 1_000_000 / elapsedSec);
-    }
-  }
+  let lastDlEmit = 0;
+
+  await Promise.all(
+    Array.from({ length: STREAMS }, async () => {
+      const dlRes = await fetch(`/api/speedtest/download?mb=${perStreamMb}`, { cache: "no-store" });
+      if (!dlRes.ok || !dlRes.body) throw new Error(`Download test failed (HTTP ${dlRes.status})`);
+      const reader = dlRes.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        dlBytes += value.byteLength;
+        const now = performance.now();
+        if (now - lastDlEmit > 120) {
+          lastDlEmit = now;
+          const elapsedSec = Math.max((now - dlStart) / 1000, 0.001);
+          const pct = 10 + Math.round((dlBytes / actualDlTarget) * 40);
+          onStatus(
+            `Testing download speed (${STREAMS} streams)...`,
+            Math.min(50, pct),
+            dlBytes / 1_000_000 / elapsedSec,
+          );
+        }
+      }
+    }),
+  );
+
   const dlSec = Math.max((performance.now() - dlStart) / 1000, 0.001);
   const downloadMBps = dlBytes / 1_000_000 / dlSec;
   const downloadMbps = (dlBytes * 8) / 1_000_000 / dlSec;
 
-  // 3. Upload test (Phone/Browser -> PC)
-  onStatus("Testing upload speed...", 55);
-  const payload = new Uint8Array(totalBytes);
-  // Fill with non-zero repeating pattern (crypto.getRandomValues caps at 64 KiB per call)
+  // 3. Parallel upload test (Phone/Browser -> PC) using a reusable 1 MiB buffer
+  // so low-memory phones do not stall allocating a huge array.
+  onStatus(`Testing upload speed (${STREAMS} streams)...`, 55);
+  const chunkSize = 1024 * 1024; // 1 MiB
   const seed = new Uint8Array(65536);
   crypto.getRandomValues(seed);
-  for (let offset = 0; offset < payload.byteLength; offset += seed.byteLength) {
-    const len = Math.min(seed.byteLength, payload.byteLength - offset);
-    payload.set(len === seed.byteLength ? seed : seed.subarray(0, len), offset);
+  const reusableChunk = new Uint8Array(chunkSize);
+  for (let offset = 0; offset < chunkSize; offset += seed.byteLength) {
+    reusableChunk.set(seed, offset);
   }
 
-  const uploadMetrics = await new Promise<{ throughputMBps: number; throughputMbps: number }>(
-    (resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      const upStart = performance.now();
-      xhr.open("POST", "/api/speedtest/upload", true);
-      xhr.setRequestHeader("Content-Type", "application/octet-stream");
-      xhr.upload.onprogress = (ev) => {
-        if (ev.lengthComputable && ev.total > 0) {
-          const elapsedSec = Math.max((performance.now() - upStart) / 1000, 0.001);
-          const pct = 55 + Math.round((ev.loaded / ev.total) * 45);
-          onStatus("Testing upload speed...", Math.min(100, pct), ev.loaded / 1_000_000 / elapsedSec);
+  const upStart = performance.now();
+  let upBytes = 0;
+  let lastUpEmit = 0;
+  const uploadsPerStream = Math.max(1, Math.ceil(totalBytes / (STREAMS * chunkSize)));
+  const actualUpTarget = uploadsPerStream * STREAMS * chunkSize;
+
+  await Promise.all(
+    Array.from({ length: STREAMS }, async () => {
+      for (let i = 0; i < uploadsPerStream; i++) {
+        const upRes = await fetch("/api/speedtest/upload", {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: reusableChunk,
+        });
+        if (!upRes.ok) throw new Error(`Upload test failed (HTTP ${upRes.status})`);
+        upBytes += chunkSize;
+        const now = performance.now();
+        if (now - lastUpEmit > 120) {
+          lastUpEmit = now;
+          const elapsedSec = Math.max((now - upStart) / 1000, 0.001);
+          const pct = 55 + Math.round((upBytes / actualUpTarget) * 45);
+          onStatus(
+            `Testing upload speed (${STREAMS} streams)...`,
+            Math.min(100, pct),
+            upBytes / 1_000_000 / elapsedSec,
+          );
         }
-      };
-      xhr.onload = () => {
-        try {
-          const data = JSON.parse(xhr.responseText) as {
-            throughputMBps?: number;
-            throughputMbps?: number;
-            message?: string;
-          };
-          if (xhr.status >= 200 && xhr.status < 300 && typeof data.throughputMBps === "number") {
-            resolve({
-              throughputMBps: data.throughputMBps,
-              throughputMbps: data.throughputMbps ?? data.throughputMBps * 8,
-            });
-          } else {
-            reject(new Error(data.message ?? `Upload test failed (HTTP ${xhr.status})`));
-          }
-        } catch {
-          reject(new Error(`Upload test failed (HTTP ${xhr.status})`));
-        }
-      };
-      xhr.onerror = () => reject(new Error("Network error during upload speed test"));
-      xhr.send(payload);
-    },
+      }
+    }),
   );
+
+  const upSec = Math.max((performance.now() - upStart) / 1000, 0.001);
+  const uploadMBps = upBytes / 1_000_000 / upSec;
+  const uploadMbps = (upBytes * 8) / 1_000_000 / upSec;
 
   onStatus("Done", 100);
   return {
@@ -264,8 +277,8 @@ export async function runWifiSpeedTest(
     pingMs,
     downloadMBps: Math.round(downloadMBps * 100) / 100,
     downloadMbps: Math.round(downloadMbps * 100) / 100,
-    uploadMBps: Math.round(uploadMetrics.throughputMBps * 100) / 100,
-    uploadMbps: Math.round(uploadMetrics.throughputMbps * 100) / 100,
+    uploadMBps: Math.round(uploadMBps * 100) / 100,
+    uploadMbps: Math.round(uploadMbps * 100) / 100,
   };
 }
 

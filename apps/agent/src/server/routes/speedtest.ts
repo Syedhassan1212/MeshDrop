@@ -4,9 +4,9 @@ import type { AgentState } from "../agent-state.js";
 import { HttpError, sendJson } from "../middleware/security.js";
 
 const MAX_SPEEDTEST_BYTES = 128 * 1024 * 1024; // 128 MiB cap
-const CHUNK_BYTES = 64 * 1024; // 64 KiB
+const CHUNK_BYTES = 256 * 1024; // 256 KiB chunks reduce syscall overhead on Wi-Fi
 
-// Reusable 64 KiB buffer filled once with pseudo-random bytes to avoid per-chunk allocation
+// Reusable 256 KiB buffer filled once with pseudo-random bytes to avoid per-chunk allocation
 // and avoid OS/Wi-Fi compression skewing results.
 const SHARED_TEST_CHUNK = crypto.randomBytes(CHUNK_BYTES);
 

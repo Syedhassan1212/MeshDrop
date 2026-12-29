@@ -1,0 +1,18 @@
+{
+  "/api/rooms/[id]/events/route": "/api/rooms/[id]/events",
+  "/api/rooms/[id]/files/[fileId]/route": "/api/rooms/[id]/files/[fileId]",
+  "/_not-found/page": "/_not-found",
+  "/api/rooms/[id]/files/route": "/api/rooms/[id]/files",
+  "/api/rooms/[id]/join/route": "/api/rooms/[id]/join",
+  "/api/rooms/[id]/leave/route": "/api/rooms/[id]/leave",
+  "/api/rooms/[id]/route": "/api/rooms/[id]",
+  "/api/rooms/route": "/api/rooms",
+  "/api/signaling/answer/route": "/api/signaling/answer",
+  "/api/signaling/offer/route": "/api/signaling/offer",
+  "/api/signaling/ice/route": "/api/signaling/ice",
+  "/api/transfers/[id]/accept/route": "/api/transfers/[id]/accept",
+  "/api/transfers/[id]/reject/route": "/api/transfers/[id]/reject",
+  "/api/transfers/request/route": "/api/transfers/request",
+  "/room/[id]/page": "/room/[id]",
+  "/page": "/"
+}

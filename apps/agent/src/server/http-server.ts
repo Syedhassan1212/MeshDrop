@@ -66,6 +66,11 @@ export class HttpAgentServer {
       });
     });
 
+    this.server.on("connection", (socket) => {
+      socket.setNoDelay(true);
+    });
+    this.server.keepAliveTimeout = 60_000;
+
     this.server.on("upgrade", (req, socket, head) => {
       this.wsHub.handleUpgrade(req, socket as import("node:net").Socket, head);
     });
