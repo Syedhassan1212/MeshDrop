@@ -63,10 +63,19 @@ export interface RoomEvent {
     | "signal.offer"
     | "signal.answer"
     | "signal.ice"
+    | "message.sent"
     | "room.closed";
   ts: string;
   targetParticipantId?: string;
   payload: Record<string, unknown>;
+}
+
+export interface RoomMessage {
+  id: string;
+  senderId: string;
+  senderName: string;
+  text: string;
+  createdAt: string;
 }
 
 export interface RoomRecord {
@@ -85,6 +94,7 @@ export interface RoomRecord {
   participants: Record<string, RoomParticipant>;
   files: Record<string, SharedFileMeta>;
   transfers: Record<string, TransferRequestRecord>;
+  messages?: RoomMessage[];
   nextEventSeq: number;
   events: RoomEvent[];
 }

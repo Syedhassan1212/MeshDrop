@@ -7,6 +7,7 @@ import { deriveRoomKey, sha256HexFromBlob } from "@/lib/crypto-client";
 import type {
   PeerDiagnostics,
   RoomEvent,
+  RoomMessage,
   RoomParticipant,
   SharedFileMeta,
   TransferRequestRecord,
@@ -37,8 +38,10 @@ export default function RoomPage() {
   const [participants, setParticipants] = useState<RoomParticipant[]>([]);
   const [files, setFiles] = useState<SharedFileMeta[]>([]);
   const [transfers, setTransfers] = useState<TransferRequestRecord[]>([]);
+  const [messages, setMessages] = useState<RoomMessage[]>([]);
+  const [chatText, setChatText] = useState("");
+  const [chatBusy, setChatBusy] = useState(false);
   const [hiddenTransferIds, setHiddenTransferIds] = useState<Set<string>>(() => new Set());
-  const [autoApprove, setAutoApprove] = useState(true);
   const [progress, setProgress] = useState<Record<string, { pct: number; mbps: number; direction: "upload" | "download" }>>({});
   const [diagnostics, setDiagnostics] = useState<Record<string, PeerDiagnostics>>({});
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -74,6 +77,7 @@ export default function RoomPage() {
       participants: RoomParticipant[];
       files: SharedFileMeta[];
       transfers: TransferRequestRecord[];
+      messages?: RoomMessage[];
       lastEventSeq: number;
     };
     setRoomName(data.room.name);
@@ -82,6 +86,7 @@ export default function RoomPage() {
     setParticipants(data.participants);
     setFiles(data.files);
     setTransfers(data.transfers);
+    if (data.messages) setMessages(data.messages);
     lastSeqRef.current = data.lastEventSeq;
   }, [roomId]);
 
@@ -188,10 +193,12 @@ export default function RoomPage() {
           participants: RoomParticipant[];
           files: SharedFileMeta[];
           transfers: TransferRequestRecord[];
+          messages?: RoomMessage[];
         };
         setParticipants(data.participants);
         setFiles(data.files);
         setTransfers(data.transfers);
+        if (data.messages) setMessages(data.messages);
         if (data.lastEventSeq > lastSeqRef.current) {
           lastSeqRef.current = data.lastEventSeq;
         }
@@ -321,13 +328,13 @@ export default function RoomPage() {
     await fetch(`/api/transfers/${encodeURIComponent(id)}/reject`, { method: "POST" });
   };
 
-  // Pre-approve incoming download requests automatically when enabled
+  // Automatically start sending whenever another device requests a file you shared
   useEffect(() => {
-    if (!autoApprove || !me || !roomKey) return;
+    if (!me || !roomKey) return;
     for (const tr of transfers) {
       if (
         tr.senderId === me.id &&
-        tr.status === "pending" &&
+        (tr.status === "accepted" || tr.status === "pending") &&
         !autoAcceptedRef.current.has(tr.id) &&
         localFilesRef.current.has(tr.fileId)
       ) {
@@ -335,7 +342,32 @@ export default function RoomPage() {
         void handleAcceptRequest(tr);
       }
     }
-  }, [autoApprove, me, roomKey, transfers]);
+  }, [me, roomKey, transfers]);
+
+  const handleSendMessage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = chatText.trim();
+    if (!text) return;
+    setChatBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+      const data = (await res.json()) as { message?: RoomMessage; error?: string };
+      if (!res.ok || !data.message) {
+        throw new Error(data.error ?? "Failed to send message");
+      }
+      setMessages((prev) => [...prev, data.message!]);
+      setChatText("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not send message");
+    } finally {
+      setChatBusy(false);
+    }
+  };
 
   const handleLeave = async () => {
     await fetch(`/api/rooms/${encodeURIComponent(roomId)}/leave`, { method: "POST" });
@@ -413,18 +445,8 @@ export default function RoomPage() {
         <section className="panel">
           <h2>Share file into room pool</h2>
           <p className="muted">
-            File metadata is listed for room members. The file itself stays on your device.
+            File metadata is listed for room members. Downloads start automatically over WebRTC.
           </p>
-          <div style={{ marginBottom: 10 }}>
-            <label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: "0.88rem" }}>
-              <input
-                type="checkbox"
-                checked={autoApprove}
-                onChange={(e) => setAutoApprove(e.target.checked)}
-              />
-              Auto-approve download requests
-            </label>
-          </div>
           <input type="file" multiple onChange={(e) => void handleShareFile(e.target.files)} />
         </section>
       </div>
@@ -456,6 +478,60 @@ export default function RoomPage() {
             </div>
           ))
         )}
+      </section>
+
+      <section className="panel">
+        <h2>Room chat ({messages.length})</h2>
+        <div
+          style={{
+            maxHeight: 240,
+            overflowY: "auto",
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
+            marginBottom: 12,
+          }}
+        >
+          {messages.length === 0 ? (
+            <p className="muted">No messages yet. Say hello to everyone in this room.</p>
+          ) : (
+            messages.map((m) => (
+              <div key={m.id} className="row" style={{ marginTop: 0, alignItems: "flex-start" }}>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontSize: "0.82rem" }}>
+                    <strong>{m.senderName}</strong>{" "}
+                    <span className="muted mono">
+                      {new Date(m.createdAt).toLocaleTimeString()}
+                    </span>
+                  </div>
+                  <div style={{ overflowWrap: "anywhere" }}>{m.text}</div>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+        <form
+          onSubmit={(e) => void handleSendMessage(e)}
+          style={{ display: "flex", gap: 8, flexWrap: "wrap" }}
+        >
+          <input
+            type="text"
+            placeholder="Type a message..."
+            value={chatText}
+            onChange={(e) => setChatText(e.target.value)}
+            style={{
+              flex: 1,
+              minWidth: 180,
+              minHeight: 44,
+              padding: "8px 12px",
+              border: "1px solid var(--border)",
+              borderRadius: "var(--radius)",
+            }}
+          />
+          <button type="submit" className="btn btn-primary" disabled={chatBusy || !chatText.trim()}>
+            {chatBusy ? "Sending..." : "Send"}
+          </button>
+        </form>
       </section>
 
       <section className="panel">
