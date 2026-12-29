@@ -8,7 +8,7 @@ import {
   isSameOrigin,
   signSession,
 } from "@/lib/security";
-import { isDurableStoreConfigured, saveRoom } from "@/lib/store";
+import { isDurableStoreConfigured, saveRoom, saveRoomNameIndex } from "@/lib/store";
 import {
   DEFAULT_ROOM_TTL_MS,
   MAX_ROOM_PARTICIPANTS,
@@ -20,7 +20,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Cross-origin request rejected" }, { status: 403 });
   }
 
-  let body: { name?: unknown; displayName?: unknown; ttlMinutes?: unknown } = {};
+  let body: { name?: unknown; passcode?: unknown; displayName?: unknown; ttlMinutes?: unknown } = {};
   try {
     body = (await req.json()) as typeof body;
   } catch {
@@ -31,6 +31,13 @@ export async function POST(req: NextRequest) {
     typeof body.name === "string" && body.name.trim().length > 0
       ? body.name.trim().slice(0, 64)
       : "LAN Room";
+  const passcode =
+    typeof body.passcode === "string" && body.passcode.trim().length > 0
+      ? body.passcode.trim()
+      : "";
+  if (passcode.length > 0 && passcode.length < 4) {
+    return NextResponse.json({ error: "Passcode must be at least 4 characters" }, { status: 400 });
+  }
   const displayName =
     typeof body.displayName === "string" && body.displayName.trim().length > 0
       ? body.displayName.trim().slice(0, 48)
@@ -51,6 +58,7 @@ export async function POST(req: NextRequest) {
     name: roomName,
     hostId,
     inviteHash: hashInviteSecret(inviteSecret),
+    ...(passcode ? { passcodeHash: hashInviteSecret(passcode) } : {}),
     inviteRevoked: false,
     maxParticipants: MAX_ROOM_PARTICIPANTS,
     createdAt: now.toISOString(),
@@ -73,6 +81,9 @@ export async function POST(req: NextRequest) {
   };
 
   await saveRoom(room);
+  if (passcode) {
+    await saveRoomNameIndex(roomName, roomId, Math.ceil(ttlMs / 1000));
+  }
 
   const sessionToken = signSession({
     roomId,

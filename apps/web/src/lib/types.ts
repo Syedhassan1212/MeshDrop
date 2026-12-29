@@ -75,6 +75,8 @@ export interface RoomRecord {
   hostId: string;
   /** SHA-256 hash of the high-entropy invitation secret. Plaintext secret is never stored. */
   inviteHash: string;
+  /** Optional SHA-256 hash of the room passcode for joining by name + passcode. */
+  passcodeHash?: string;
   inviteRevoked: boolean;
   maxParticipants: number;
   createdAt: string;

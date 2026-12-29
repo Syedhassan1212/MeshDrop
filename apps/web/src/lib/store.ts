@@ -4,6 +4,7 @@ const MAX_EVENTS_PER_ROOM = 200;
 
 interface MemoryGlobal {
   __meshdropRooms?: Map<string, RoomRecord>;
+  __meshdropRoomNames?: Map<string, string>;
 }
 
 function getMemoryStore(): Map<string, RoomRecord> {
@@ -12,6 +13,36 @@ function getMemoryStore(): Map<string, RoomRecord> {
     g.__meshdropRooms = new Map<string, RoomRecord>();
   }
   return g.__meshdropRooms;
+}
+
+function getMemoryNameIndex(): Map<string, string> {
+  const g = globalThis as unknown as MemoryGlobal;
+  if (!g.__meshdropRoomNames) {
+    g.__meshdropRoomNames = new Map<string, string>();
+  }
+  return g.__meshdropRoomNames;
+}
+
+function normalizeRoomName(name: string): string {
+  return name.trim().toLowerCase();
+}
+
+export async function saveRoomNameIndex(name: string, roomId: string, ttlSec: number): Promise<void> {
+  const key = `meshdrop:roomname:${normalizeRoomName(name)}`;
+  if (hasUpstash()) {
+    await upstashCommand(["SET", key, roomId, "EX", ttlSec]);
+  } else {
+    getMemoryNameIndex().set(normalizeRoomName(name), roomId);
+  }
+}
+
+export async function getRoomIdByName(name: string): Promise<string | null> {
+  const normalized = normalizeRoomName(name);
+  if (hasUpstash()) {
+    const id = (await upstashCommand(["GET", `meshdrop:roomname:${normalized}`])) as string | null;
+    return id ?? null;
+  }
+  return getMemoryNameIndex().get(normalized) ?? null;
 }
 
 function hasUpstash(): boolean {
