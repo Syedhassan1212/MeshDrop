@@ -50,13 +50,13 @@ export async function POST(req: NextRequest) {
     senderName: file.ownerName,
     receiverId: receiver.id,
     receiverName: receiver.name,
-    status: "pending",
+    status: "accepted",
     createdAt: now,
     updatedAt: now,
   };
 
   room.transfers[transfer.id] = transfer;
-  appendRoomEvent(room, "transfer.requested", { transfer }, file.ownerId);
+  appendRoomEvent(room, "transfer.accepted", { transfer }, file.ownerId);
   await saveRoom(room);
 
   return NextResponse.json({ transfer }, { status: 201 });

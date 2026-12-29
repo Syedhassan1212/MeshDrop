@@ -36,6 +36,7 @@ export async function GET(
     participants: Object.values(room.participants),
     files: Object.values(room.files),
     transfers: Object.values(room.transfers),
+    messages: room.messages ?? [],
     lastEventSeq: room.nextEventSeq - 1,
   });
 }
