@@ -3,6 +3,7 @@ import {
   generateId,
   getSessionCookieName,
   hashInviteSecret,
+  isHttpsRequest,
   isSameOrigin,
   signSession,
   timingSafeEqualHex,
@@ -93,7 +94,7 @@ export async function POST(req: NextRequest) {
   res.cookies.set(getSessionCookieName(), sessionToken, {
     httpOnly: true,
     sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
+    secure: isHttpsRequest(req),
     path: "/",
     expires: new Date(room.expiresAt),
   });

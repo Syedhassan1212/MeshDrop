@@ -37,7 +37,9 @@ export default function RoomPage() {
   const [participants, setParticipants] = useState<RoomParticipant[]>([]);
   const [files, setFiles] = useState<SharedFileMeta[]>([]);
   const [transfers, setTransfers] = useState<TransferRequestRecord[]>([]);
-  const [progress, setProgress] = useState<Record<string, { pct: number; mbps: number }>>({});
+  const [hiddenTransferIds, setHiddenTransferIds] = useState<Set<string>>(() => new Set());
+  const [autoApprove, setAutoApprove] = useState(true);
+  const [progress, setProgress] = useState<Record<string, { pct: number; mbps: number; direction: "upload" | "download" }>>({});
   const [diagnostics, setDiagnostics] = useState<Record<string, PeerDiagnostics>>({});
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -45,6 +47,7 @@ export default function RoomPage() {
 
   const localFilesRef = useRef<Map<string, File>>(new Map());
   const peersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const autoAcceptedRef = useRef<Set<string>>(new Set());
   const lastSeqRef = useRef(0);
 
   // Extract secret from URL #fragment (never sent to server)
@@ -120,7 +123,10 @@ export default function RoomPage() {
             roomKey,
             callbacks: {
               onProgress: ({ pct, throughputMBps }) =>
-                setProgress((p) => ({ ...p, [transferId]: { pct, mbps: throughputMBps } })),
+                setProgress((p) => ({
+                  ...p,
+                  [transferId]: { pct, mbps: throughputMBps, direction: "download" },
+                })),
               onDiagnostics: (diag) =>
                 setDiagnostics((d) => ({ ...d, [transferId]: diag })),
               onComplete: ({ verified }) => {
@@ -286,7 +292,10 @@ export default function RoomPage() {
         roomKey,
         callbacks: {
           onProgress: ({ pct, throughputMBps }) =>
-            setProgress((p) => ({ ...p, [tr.id]: { pct, mbps: throughputMBps } })),
+            setProgress((p) => ({
+              ...p,
+              [tr.id]: { pct, mbps: throughputMBps, direction: "upload" },
+            })),
           onDiagnostics: (diag) =>
             setDiagnostics((d) => ({ ...d, [tr.id]: diag })),
           onComplete: () => setStatusMsg(`Finished sending ${tr.fileName} over WebRTC.`),
@@ -311,6 +320,22 @@ export default function RoomPage() {
   const handleRejectRequest = async (id: string) => {
     await fetch(`/api/transfers/${encodeURIComponent(id)}/reject`, { method: "POST" });
   };
+
+  // Pre-approve incoming download requests automatically when enabled
+  useEffect(() => {
+    if (!autoApprove || !me || !roomKey) return;
+    for (const tr of transfers) {
+      if (
+        tr.senderId === me.id &&
+        tr.status === "pending" &&
+        !autoAcceptedRef.current.has(tr.id) &&
+        localFilesRef.current.has(tr.fileId)
+      ) {
+        autoAcceptedRef.current.add(tr.id);
+        void handleAcceptRequest(tr);
+      }
+    }
+  }, [autoApprove, me, roomKey, transfers]);
 
   const handleLeave = async () => {
     await fetch(`/api/rooms/${encodeURIComponent(roomId)}/leave`, { method: "POST" });
@@ -390,6 +415,16 @@ export default function RoomPage() {
           <p className="muted">
             File metadata is listed for room members. The file itself stays on your device.
           </p>
+          <div style={{ marginBottom: 10 }}>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: "0.88rem" }}>
+              <input
+                type="checkbox"
+                checked={autoApprove}
+                onChange={(e) => setAutoApprove(e.target.checked)}
+              />
+              Auto-approve download requests
+            </label>
+          </div>
           <input type="file" multiple onChange={(e) => void handleShareFile(e.target.files)} />
         </section>
       </div>
@@ -425,30 +460,48 @@ export default function RoomPage() {
 
       <section className="panel">
         <h2>Transfers &amp; WebRTC diagnostics</h2>
-        {transfers.length === 0 ? (
+        {transfers.filter((tr) => !hiddenTransferIds.has(tr.id)).length === 0 ? (
           <p className="muted">No transfer requests yet.</p>
         ) : (
-          transfers.map((tr) => {
-            const p = progress[tr.id];
-            const d = diagnostics[tr.id];
-            return (
-              <div key={tr.id} className="row" style={{ flexDirection: "column", alignItems: "stretch" }}>
-                <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-                  <span>
-                    <strong>{tr.fileName}</strong> ({tr.senderName} to {tr.receiverName})
-                  </span>
-                  <span className="badge active">{tr.status}</span>
-                </div>
-                {p && (
-                  <>
-                    <div className="progress-track">
-                      <div className="progress-fill" style={{ width: `${p.pct}%` }} />
+          transfers
+            .filter((tr) => !hiddenTransferIds.has(tr.id))
+            .map((tr) => {
+              const p = progress[tr.id];
+              const d = diagnostics[tr.id];
+              return (
+                <div key={tr.id} className="row" style={{ flexDirection: "column", alignItems: "stretch" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                    <span>
+                      <strong>{tr.fileName}</strong> ({tr.senderName} to {tr.receiverName})
+                    </span>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <span className="badge active">{tr.status}</span>
+                      <button
+                        type="button"
+                        className="btn btn-compact"
+                        onClick={() =>
+                          setHiddenTransferIds((prev) => {
+                            const next = new Set(prev);
+                            next.add(tr.id);
+                            return next;
+                          })
+                        }
+                      >
+                        Remove
+                      </button>
                     </div>
-                    <div className="muted mono">
-                      {p.pct}% · {p.mbps.toFixed(1)} MB/s
-                    </div>
-                  </>
-                )}
+                  </div>
+                  {p && (
+                    <>
+                      <div className="progress-track">
+                        <div className="progress-fill" style={{ width: `${p.pct}%` }} />
+                      </div>
+                      <div className="muted mono">
+                        {p.pct}% · {p.direction === "upload" ? "Upload" : "Download"}{" "}
+                        {p.mbps.toFixed(1)} MB/s ({(p.mbps * 8).toFixed(1)} Mbps)
+                      </div>
+                    </>
+                  )}
                 {d && (
                   <div className="muted mono">
                     Path: {d.networkPath} ({d.candidateType}) · ICE: {d.iceState} · DC:{" "}
