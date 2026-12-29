@@ -104,7 +104,7 @@ export async function sendFileOverDataChannel(params: {
   dc: RTCDataChannel;
   file: File;
   transferId: string;
-  roomKey: CryptoKey;
+  roomKey: CryptoKey | null;
   signal?: AbortSignal;
   callbacks: TransferCallbacks;
 }): Promise<void> {
@@ -136,7 +136,8 @@ export async function sendFileOverDataChannel(params: {
       dc.addEventListener("close", onClose);
     });
 
-  // Send JSON start metadata frame
+  // Send JSON start metadata frame (including whether chunks use app-layer AES-GCM)
+  const useAppEncryption = Boolean(roomKey);
   dc.send(
     JSON.stringify({
       type: "meta",
@@ -144,6 +145,7 @@ export async function sendFileOverDataChannel(params: {
       fileName: file.name,
       fileSize: file.size,
       totalChunks,
+      encrypted: useAppEncryption,
     }),
   );
 
@@ -190,15 +192,16 @@ export function attachReceiverDataChannel(params: {
   transferId: string;
   expectedSha256: string;
   expectedSize: number;
-  roomKey: CryptoKey;
+  roomKey: CryptoKey | null;
   callbacks: TransferCallbacks;
 }): void {
   const { pc, dc, transferId, expectedSha256, expectedSize, roomKey, callbacks } = params;
   dc.binaryType = "arraybuffer";
 
-  const chunks: ArrayBuffer[] = [];
+  const chunkMap = new Map<number, ArrayBuffer>();
   let bytesReceived = 0;
   let fileName = "download.bin";
+  let encrypted = Boolean(roomKey);
   const startMs = performance.now();
   let chain: Promise<void> = Promise.resolve();
 
@@ -209,18 +212,23 @@ export function attachReceiverDataChannel(params: {
           const msg = JSON.parse(ev.data) as {
             type?: string;
             fileName?: string;
+            encrypted?: boolean;
           };
-          if (msg.type === "meta" && msg.fileName) {
-            fileName = msg.fileName;
+          if (msg.type === "meta") {
+            if (msg.fileName) fileName = msg.fileName;
+            if (typeof msg.encrypted === "boolean") encrypted = msg.encrypted;
           } else if (msg.type === "cancel") {
             callbacks.onError(new Error("Transfer cancelled by sender"));
           } else if (msg.type === "done") {
-            const blob = new Blob(chunks);
+            const ordered = Array.from(chunkMap.entries())
+              .sort((a, b) => a[0] - b[0])
+              .map((entry) => entry[1]);
+            const blob = new Blob(ordered);
             const actualSha = await sha256HexFromBlob(blob);
             const verified = actualSha === expectedSha256;
             if (!verified) {
               callbacks.onError(
-                new Error(`SHA-256 verification failed (expected ${expectedSha256.slice(0, 10)})`),
+                new Error(`SHA-256 verification failed (expected ${expectedSha256.slice(0, 10)}, got ${actualSha.slice(0, 10)})`),
               );
               return;
             }
@@ -238,8 +246,10 @@ export function attachReceiverDataChannel(params: {
         }
 
         const { chunkIndex, iv, ciphertext } = unpackEncryptedChunk(ev.data as ArrayBuffer);
-        const plaintext = await decryptChunk(roomKey, iv, ciphertext, transferId, chunkIndex);
-        chunks.push(plaintext);
+        const plaintext = encrypted
+          ? await decryptChunk(roomKey, iv, ciphertext, transferId, chunkIndex)
+          : ciphertext;
+        chunkMap.set(chunkIndex, plaintext);
         bytesReceived += plaintext.byteLength;
 
         const elapsedSec = Math.max((performance.now() - startMs) / 1000, 0.001);

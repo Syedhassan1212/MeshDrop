@@ -42,7 +42,9 @@ export default function RoomPage() {
   const [chatText, setChatText] = useState("");
   const [chatBusy, setChatBusy] = useState(false);
   const [hiddenTransferIds, setHiddenTransferIds] = useState<Set<string>>(() => new Set());
-  const [progress, setProgress] = useState<Record<string, { pct: number; mbps: number; direction: "upload" | "download" }>>({});
+  const [progress, setProgress] = useState<
+    Record<string, { pct: number; mbps: number; bytes: number; total: number; direction: "upload" | "download" }>
+  >({});
   const [diagnostics, setDiagnostics] = useState<Record<string, PeerDiagnostics>>({});
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -101,7 +103,6 @@ export default function RoomPage() {
 
   const handleSignalingEvent = useCallback(
     async (ev: RoomEvent) => {
-      if (!roomKey) return;
       if (ev.type === "signal.offer") {
         const transferId = String(ev.payload.transferId);
         const fromId = String(ev.payload.fromParticipantId);
@@ -111,7 +112,17 @@ export default function RoomPage() {
 
         const pc = createLanPeerConnection();
         peersRef.current.set(transferId, pc);
-        pc.onicecandidate = (iceEv) => {
+        pc.oniceconnectionstatechange = () => {
+      const state = pc.iceConnectionState;
+      setStatusMsg(`WebRTC connection (${tr.fileName}): ${state}`);
+      if (state === "failed" || state === "disconnected") {
+        setError(
+          `Direct WebRTC connection ${state} for ${tr.fileName}. Ensure both devices are on the same Wi-Fi without AP isolation.`,
+        );
+      }
+    };
+
+    pc.onicecandidate = (iceEv) => {
           if (!iceEv.candidate) return;
           void fetch("/api/signaling/ice", {
             method: "POST",
@@ -132,10 +143,16 @@ export default function RoomPage() {
             expectedSize: tr.fileSize,
             roomKey,
             callbacks: {
-              onProgress: ({ pct, throughputMBps }) =>
+              onProgress: ({ bytesTransferred, totalBytes, pct, throughputMBps }) =>
                 setProgress((p) => ({
                   ...p,
-                  [transferId]: { pct, mbps: throughputMBps, direction: "download" },
+                  [transferId]: {
+                    pct,
+                    mbps: throughputMBps,
+                    bytes: bytesTransferred,
+                    total: totalBytes,
+                    direction: "download",
+                  },
                 })),
               onDiagnostics: (diag) =>
                 setDiagnostics((d) => ({ ...d, [transferId]: diag })),
@@ -264,7 +281,6 @@ export default function RoomPage() {
   };
 
   const handleAcceptRequest = async (tr: TransferRequestRecord) => {
-    if (!roomKey) return;
     const localFile = localFilesRef.current.get(tr.fileId);
     if (!localFile) {
       setError("Original file is no longer loaded in this browser tab.");
@@ -282,6 +298,16 @@ export default function RoomPage() {
     const pc = createLanPeerConnection();
     peersRef.current.set(tr.id, pc);
     const dc = pc.createDataChannel(`meshdrop-${tr.id}`, { ordered: true });
+
+    pc.oniceconnectionstatechange = () => {
+      const state = pc.iceConnectionState;
+      setStatusMsg(`WebRTC connection (${tr.fileName}): ${state}`);
+      if (state === "failed" || state === "disconnected") {
+        setError(
+          `Direct WebRTC connection ${state} for ${tr.fileName}. Ensure both devices are on the same Wi-Fi without AP isolation.`,
+        );
+      }
+    };
 
     pc.onicecandidate = (iceEv) => {
       if (!iceEv.candidate) return;
@@ -304,10 +330,16 @@ export default function RoomPage() {
         transferId: tr.id,
         roomKey,
         callbacks: {
-          onProgress: ({ pct, throughputMBps }) =>
+          onProgress: ({ bytesTransferred, totalBytes, pct, throughputMBps }) =>
             setProgress((p) => ({
               ...p,
-              [tr.id]: { pct, mbps: throughputMBps, direction: "upload" },
+              [tr.id]: {
+                pct,
+                mbps: throughputMBps,
+                bytes: bytesTransferred,
+                total: totalBytes,
+                direction: "upload",
+              },
             })),
           onDiagnostics: (diag) =>
             setDiagnostics((d) => ({ ...d, [tr.id]: diag })),
@@ -336,7 +368,7 @@ export default function RoomPage() {
 
   // Automatically start sending whenever another device requests a file you shared
   useEffect(() => {
-    if (!me || !roomKey) return;
+    if (!me) return;
     for (const tr of transfers) {
       if (
         tr.senderId === me.id &&
@@ -579,7 +611,8 @@ export default function RoomPage() {
                         <div className="progress-fill" style={{ width: `${p.pct}%` }} />
                       </div>
                       <div className="muted mono">
-                        {p.pct}% · {p.direction === "upload" ? "Upload" : "Download"}{" "}
+                        {p.direction === "upload" ? "Uploaded" : "Downloaded"}{" "}
+                        {formatBytes(p.bytes)} / {formatBytes(p.total)} ({p.pct}%) ·{" "}
                         {p.mbps.toFixed(1)} MB/s ({(p.mbps * 8).toFixed(1)} Mbps)
                       </div>
                     </>

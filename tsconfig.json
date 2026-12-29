@@ -25,6 +25,7 @@
   "exclude": [
     "node_modules",
     "dist",
-    "apps/dashboard"
+    "apps/dashboard",
+    "apps/web"
   ]
 }
