@@ -51,7 +51,12 @@ export default function RoomPage() {
   const localFilesRef = useRef<Map<string, File>>(new Map());
   const peersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const autoAcceptedRef = useRef<Set<string>>(new Set());
+  const transfersRef = useRef<TransferRequestRecord[]>([]);
   const lastSeqRef = useRef(0);
+
+  useEffect(() => {
+    transfersRef.current = transfers;
+  }, [transfers]);
 
   // Extract secret from URL #fragment (never sent to server)
   useEffect(() => {
@@ -101,7 +106,7 @@ export default function RoomPage() {
         const transferId = String(ev.payload.transferId);
         const fromId = String(ev.payload.fromParticipantId);
         const sdp = ev.payload.sdp as RTCSessionDescriptionInit;
-        const tr = transfers.find((t) => t.id === transferId);
+        const tr = transfersRef.current.find((t) => t.id === transferId);
         if (!tr) return;
 
         const pc = createLanPeerConnection();
@@ -197,6 +202,7 @@ export default function RoomPage() {
         };
         setParticipants(data.participants);
         setFiles(data.files);
+        transfersRef.current = data.transfers;
         setTransfers(data.transfers);
         if (data.messages) setMessages(data.messages);
         if (data.lastEventSeq > lastSeqRef.current) {
@@ -254,7 +260,7 @@ export default function RoomPage() {
       return;
     }
     setTransfers((prev) => [data.transfer!, ...prev]);
-    setStatusMsg("Download requested. Waiting for the file owner to approve.");
+    setStatusMsg(`Starting direct WebRTC download of ${data.transfer.fileName}...`);
   };
 
   const handleAcceptRequest = async (tr: TransferRequestRecord) => {
@@ -472,7 +478,7 @@ export default function RoomPage() {
                   className="btn btn-compact btn-primary"
                   onClick={() => void handleRequestDownload(f.id)}
                 >
-                  Request download
+                  Download
                 </button>
               )}
             </div>
@@ -535,9 +541,9 @@ export default function RoomPage() {
       </section>
 
       <section className="panel">
-        <h2>Transfers &amp; WebRTC diagnostics</h2>
+        <h2>Downloads &amp; speed</h2>
         {transfers.filter((tr) => !hiddenTransferIds.has(tr.id)).length === 0 ? (
-          <p className="muted">No transfer requests yet.</p>
+          <p className="muted">No active downloads yet.</p>
         ) : (
           transfers
             .filter((tr) => !hiddenTransferIds.has(tr.id))
